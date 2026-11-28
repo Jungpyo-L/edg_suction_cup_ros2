@@ -77,7 +77,7 @@ Repeat 3-7 with `--cup ch6` after swapping the cup (calibration and chamber chec
 Files: `ais_haptic/robot_frame.py` (frames, cup config, chamber fit, servoL target integrator),
 `ais_haptic/ros_io.py` (pressure / vacuum / sync on a background-spun node, raw-stream recording),
 `ais/config/cups.json` (TCP, lip radius, chamber map; `calibrated: false` until step 4).
-Results in `~/EDG_Experiment/ais_robot_demo/`:
+Results in `~/EDG_Experiment/ais_robot/` (index: its README.md; pass `--results` per run, e.g. `press5mm/ch6_speed1`):
 
 | File | Contents |
 |---|---|

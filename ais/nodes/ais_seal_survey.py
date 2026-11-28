@@ -14,7 +14,7 @@
 # Grid map (--grid_mm H --grid_step S): presses on a square grid of +-H mm around that point instead, zeroing once per
 # object and lifting 5 mm between points: the measured sealed region, to compare with the simulator at the same poses.
 #   ros2 run suction_cup ais_seal_survey.py --cup ch3 --objects 8,1,7 --grid_mm 6 --grid_step 1 --hold_s 2
-# Output: table on screen and ~/EDG_Experiment/ais_robot_demo/seal_survey_<time>.json (with the vacuum time course).
+# Output: table on screen and ~/EDG_Experiment/ais_robot/seal/seal_survey_<time>.json (with the vacuum time course).
 
 import sys
 from pathlib import Path
@@ -187,5 +187,5 @@ if __name__ == "__main__":
     parser.add_argument("--q6_home_deg", type=float, default=0.0)
     parser.add_argument("--repo", default="~/projects/2D_Haptic_Search")
     parser.add_argument("--cups", default="~/ros2_ws/src/suction_cup/ais/config/cups.json")
-    parser.add_argument("--results", default="~/EDG_Experiment/ais_robot_demo")
+    parser.add_argument("--results", default="~/EDG_Experiment/ais_robot/seal")
     main(parser.parse_args())

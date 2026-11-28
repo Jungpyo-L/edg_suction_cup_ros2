@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render trials saved by ais_trial_runner.py (robot, or the simulator stand-in of test_runner_loop.py) as mp4.
 
-  python3 ais/tools/ais_replay_video.py ~/EDG_Experiment/ais_robot_demo --trials 0-5 [--ref DIR] [--out DIR]
+  python3 ais/tools/ais_replay_video.py ~/EDG_Experiment/ais_robot/press5mm/ch6_speed1 --trials 0-5 [--ref DIR] [--out DIR]
 Left: top view in the object frame (as-built polygon, 30 mm boundary, cup chambers coloured by vacuum, path).
 Right: chamber vacuum (simulator order) with the success threshold, and the applied body-frame action.
 --ref DIR overlays the path of the same trial number from another results folder (e.g. simulation vs robot).

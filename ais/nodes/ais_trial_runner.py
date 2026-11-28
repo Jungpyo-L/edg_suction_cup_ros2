@@ -477,7 +477,7 @@ if __name__ == '__main__':
     parser.add_argument('--q6_home_deg', type=float, default=0.0, help='wrist 3 is unwound to within 180 deg of this before each trial')
     parser.add_argument('--schedule', default=None, help='default: trial_schedule.csv (3ch, 6ch) or trial_schedule_ch45.csv (4ch, 5ch) of the fixture')
     parser.add_argument('--calibration', default=None, help='default <repo>/robot/calibration/fixture_calibration_<cup>.json')
-    parser.add_argument('--results', default='~/EDG_Experiment/ais_robot_demo')
+    parser.add_argument('--results', default='~/EDG_Experiment/ais_robot/unsorted')
     parser.add_argument('--repo', default=repo)
     parser.add_argument('--cups', default='~/ros2_ws/src/suction_cup/ais/config/cups.json')
     parser.add_argument('--policies', default='~/ros2_ws/src/suction_cup/ais/policies')
