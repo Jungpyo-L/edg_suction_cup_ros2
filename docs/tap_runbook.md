@@ -251,6 +251,73 @@ ros2 run suction_cup go_home.py
 
 `--lift 0.10` lifts further before crossing.
 
+## 5b. Holding an object while the arm moves: `payload_motion_experiment.py`
+
+Records the chamber pressures while the cup holds an object and the arm moves.
+You switch the vacuum on and press the object on; the script only moves the
+arm. Startup is the same two terminals as section 2.
+
+**Where it can move.** Every move goes out from one jogged start point and
+straight back: linear moves of `--distance` (150 mm) along base ±x, ±y, ±z, and
+tilts (rx, ry) and twists (rz) of `--angle` (15°) about the TCP. The arm never
+leaves start ±distance on any axis. Hard limits in the script: 150 mm, 30°,
+0.5 m/s, 3 m/s², 90 °/s, 180 °/s².
+
+1. Jog the start point with **no object on** and rehearse every move slowly
+   (50 mm/s, 10 °/s, nothing recorded). Pick a point where a hanging object
+   has at least 180 mm clear on every side and below. Keep a hand on the
+   e-stop and watch the whole swept space:
+
+```bash
+ros2 run suction_cup payload_motion_experiment.py --jog --rehearse
+```
+
+2. Check the plan and its duration (no robot needed):
+
+```bash
+ros2 run suction_cup payload_motion_experiment.py --mass 200 --dry-run
+```
+
+3. One run per object. The arm goes to the saved start point and waits: turn
+   the vacuum on, press the object on until it holds, let go, press Enter.
+
+```bash
+ros2 run suction_cup payload_motion_experiment.py --mass 200
+```
+
+4. At the end the arm stays at the start point with the object on. Hold the
+   object, turn the vacuum off, then run `go_home.py`.
+
+Default plan: 6 linear moves at 50, 100 and 150 mm/s, each at 0.5, 1 and 2
+m/s², then 6 rotations at 5, 10 and 20 °/s (120 °/s²): 72 moves, about 12 min
+per object. Slowest first, so a weak seal shows on the gentlest moves. Each
+move has a 2 s pause before and after (`--settle`, `--hold`).
+
+Ctrl-C stops the move, eases back to the start point (object still on) and
+saves what was recorded.
+
+The `.mat` holds the usual topics plus `tcp_trace` (time, TCP pose, actual and
+target TCP speed at about 125 Hz; differentiate the target speed for the
+acceleration) and `move_table` (one row per move with its out/back start and
+end times; columns in `move_columns`). `/sync` is `move*10 + event`: 1 out
+starts, 2 out ends, 3 back starts, 4 back ends, 0 baseline.
+
+Plots (laptop or lab machine), one set per run:
+
+```bash
+python3 ml/plot_payload_motion.py ~/EDG_Experiment/*/DataLog_*Payload_motion*.mat --out data/ml/figs/<date>
+```
+
+It writes `<run>_overview.png` (the whole run: every chamber and the arm's
+speed, for drift and seal loss) and one `<run>_<move>.png` per direction (a
+grid of speed rows by acceleration columns; each cell is the pressure change
+during that move with the speed profile below it, grey bands where the speed
+is changing, one y range per figure). It also prints each move's peak pressure
+change per chamber.
+
+Start with light objects (100-200 g) with a smooth, flat, airtight top and the
+mass centred under the cup, and tie a slack tether.
+
 ## 6. Testing a trained model live
 
 Tap a sphere and print the prediction. `--at` taps a saved apex without
