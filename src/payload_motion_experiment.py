@@ -33,6 +33,7 @@ The .mat holds the usual topics plus:
 
 import argparse
 import json
+import math
 import os
 import signal
 import sys
@@ -177,6 +178,71 @@ def move_seconds(move, args):
         distance, speed, acc = args.angle, move["speed"], move["acc"]
     peak, cruise = profile(distance, speed, acc)
     return 2.0 * peak / acc + cruise
+
+
+# Rotations are streamed with servoL along a profile computed here: moveL
+# ignored the speed given for a pure rotation (2026-12-04 rehearsal: a 15 deg
+# turn asked at 10 deg/s took 0.72 s instead of 1.83 s).
+SERVO_DT = 1.0 / 125.0
+SERVO_LOOKAHEAD = 0.05
+SERVO_GAIN = 500
+SERVO_TAIL = 0.3       # s holding the end pose so the servo settles on it
+
+
+def travelled(t, total, speed, acc):
+    """Distance (or angle) covered after t seconds of a trapezoid move."""
+    peak, cruise = profile(total, speed, acc)
+    ramp = peak / acc
+    end = 2.0 * ramp + cruise
+    if t <= 0.0:
+        return 0.0
+    if t >= end:
+        return total
+    if t < ramp:
+        return 0.5 * acc * t * t
+    if t < ramp + cruise:
+        return 0.5 * acc * ramp * ramp + peak * (t - ramp)
+    left = end - t
+    return total - 0.5 * acc * left * left
+
+
+def stream_rotation(rtde_c, from_pose, to_pose, speed_deg, acc_deg):
+    """Turn the tool about its own point from one pose to another, sending the
+    pose 125 times a second so the angular speed and acceleration are exactly
+    the ones asked for. The position never changes."""
+    r0 = R.from_rotvec(from_pose[3:])
+    turn = R.from_rotvec(to_pose[3:]) * r0.inv()
+    total = turn.magnitude()
+    if total < 1e-9:
+        return
+    axis = turn.as_rotvec() / total
+    speed, acc = np.radians(speed_deg), np.radians(acc_deg)
+    peak, cruise = profile(total, speed, acc)
+    end = 2.0 * peak / acc + cruise
+    steps = int(math.ceil((end + SERVO_TAIL) / SERVO_DT))
+    try:
+        for step in range(steps + 1):
+            period = rtde_c.initPeriod()
+            angle = travelled(step * SERVO_DT, total, speed, acc)
+            pose = list(from_pose[:3]) + list(
+                (R.from_rotvec(axis * angle) * r0).as_rotvec())
+            rtde_c.servoL(pose, 0.5, 0.5, SERVO_DT, SERVO_LOOKAHEAD, SERVO_GAIN)
+            rtde_c.waitPeriod(period)
+    finally:
+        rtde_c.servoStop(2.0)
+
+
+def peak_speed(rows, t_from, t_to, kind):
+    """Largest measured TCP speed between two times: mm/s for linear moves,
+    deg/s for rotations. None if the recorder has nothing there."""
+    if not rows:
+        return None
+    data = np.array([r for r in rows if t_from <= r[0] <= t_to])
+    if data.size == 0:
+        return None
+    if kind == 0:
+        return float(np.max(np.linalg.norm(data[:, 7:10], axis=1)) * 1e3)
+    return float(np.degrees(np.max(np.linalg.norm(data[:, 10:13], axis=1))))
 
 
 # The pressure answers a speed change some 0.1-0.3 s late (the tap runs
@@ -372,6 +438,10 @@ def main(args):
         try:
             if rtde_help is not None:
                 try:
+                    rtde_help.rtde_c.servoStop(2.0)
+                except Exception:
+                    pass
+                try:
                     rtde_help.rtde_c.stopL(1.0)
                     time.sleep(0.2)
                 except Exception as exc:
@@ -459,17 +529,23 @@ def main(args):
                   "recorded. Watch the space the cup sweeps; keep a hand on the "
                   "e-stop." % (REHEARSE_SPEED * 1e3, REHEARSE_ROT_SPEED))
             input("Press <Enter> to start.")
+            # Not saved, only read back to check each move's speed.
+            recorder = TcpRecorder(rtde_help.rtde_r)
+            recorder.start()
 
         started = time.monotonic()
         for index, (move, target) in enumerate(zip(plan, targets)):
+            speed, acc = move["speed"], move["acc"]
             if move["kind"] == 0:
-                speed, acc = move["speed"], move["acc"]
                 desc = "%.0f mm/s, %.2f m/s^2" % (speed * 1e3, acc)
             else:
-                # moveL takes a pure rotation's speed and acceleration in
-                # rad/s and rad/s^2.
-                speed, acc = np.radians(move["speed"]), np.radians(move["acc"])
-                desc = "%.0f deg/s, %.0f deg/s^2" % (move["speed"], move["acc"])
+                desc = "%.0f deg/s, %.0f deg/s^2" % (speed, acc)
+
+            def go(to_pose, from_pose):
+                if move["kind"] == 0:
+                    rtde_help.rtde_c.moveL(to_pose, speed, acc, False)
+                else:
+                    stream_rotation(rtde_help.rtde_c, from_pose, to_pose, speed, acc)
             if args.step:
                 input("  [%d/%d] %s at %s - <Enter> to move"
                       % (index + 1, len(plan), move["name"], desc))
@@ -482,22 +558,32 @@ def main(args):
                    move["speed"], move["acc"]]
             row.append(time.time())
             publish(index, EVENT_OUT_START)
-            rtde_help.rtde_c.moveL(target, speed, acc, False)
+            go(target, home)
             row.append(time.time())
             publish(index, EVENT_OUT_END)
-            # A move that took far longer or shorter than its profile says the
-            # controller read the speed differently (e.g. a rotation's speed
-            # not taken as rad/s). Worth stopping to look at.
-            expected = move_seconds(move, args)
+            # Check the move against its plan: how long it took and how fast
+            # the arm actually went. Either far off means the controller did
+            # not move as asked - stop and look before recording.
+            expected = move_seconds(move, args) + (SERVO_TAIL if move["kind"] else 0.0)
             took = row[7] - row[6]
-            if not 0.6 * expected <= took <= 1.6 * expected + 0.3:
-                print("  WARNING: %s took %.2f s, expected about %.2f s. Check "
-                      "the speed the arm actually moved at."
-                      % (move["name"], took, expected))
+            planned = profile(args.distance if move["kind"] == 0 else args.angle,
+                              speed, acc)[0] * (1e3 if move["kind"] == 0 else 1.0)
+            time.sleep(0.1)
+            measured = peak_speed(recorder.rows if recorder else [], row[6], row[7] + 0.1,
+                                  move["kind"])
+            unit = "mm/s" if move["kind"] == 0 else "deg/s"
+            if measured is not None:
+                print("      took %.2f s (plan %.2f s), peak %.1f %s (plan %.1f)"
+                      % (took, expected, measured, unit, planned))
+            off_time = not 0.75 * expected <= took <= 1.3 * expected + 0.2
+            off_speed = measured is not None and not 0.75 * planned <= measured <= 1.25 * planned
+            if off_time or off_speed:
+                print("  WARNING: %s did not move as planned (see the line above)."
+                      % move["name"])
             time.sleep(args.hold)
             row.append(time.time())
             publish(index, EVENT_BACK_START)
-            rtde_help.rtde_c.moveL(home, speed, acc, False)
+            go(home, target)
             row.append(time.time())
             publish(index, EVENT_BACK_END)
             move_rows.append(row)
