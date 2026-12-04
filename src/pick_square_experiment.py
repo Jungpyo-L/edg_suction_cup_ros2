@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Pick an object up off the table, carry it round a square, set it back down,
-then the same square the other way - at several accelerations.
+"""Pick an object up off the table, carry it round a square (or a circle), set
+it back down, then the same path the other way - at several accelerations.
 
 You jog the cup down onto the object once (the pick point is saved), switch the
 vacuum on, and the script does the rest. For each acceleration in --accs:
@@ -11,20 +11,27 @@ vacuum on, and the script does the rest. For each acceleration in --accs:
 
 The square has side --side, lies in the horizontal plane --lift above the pick
 point, starts and ends above it, and runs toward +x and +y from there. It stops
-at each corner (moveL per side) at --speed and the given acceleration. Lifts and
-lowers are slow. Every point is checked before the arm moves.
+at each corner (moveL per side) at --speed and the given acceleration.
+--shape circle runs instead one horizontal circle of diameter --side through
+the point above the pick point, centred --side/2 toward +x (so it reaches x 0
+to +side, y -side/2 to +side/2), at constant --speed between a speed-up and a
+slow-down at the given acceleration, streamed with servoL. --shape both does
+the square pair then the circle pair at each acceleration. Lifts and lowers
+are slow. Every point is checked before the arm moves.
 
     ros2 run suction_cup pick_square_experiment.py --jog --rehearse
     ros2 run suction_cup pick_square_experiment.py --mass 400
+    ros2 run suction_cup pick_square_experiment.py --mass 400 --shape circle
     ros2 run suction_cup pick_square_experiment.py --mass 400 --dry-run
 
 --rehearse runs the whole sequence slowly with no object and nothing recorded.
 
 The .mat is laid out like payload_motion_experiment.py's, so
 ml/plot_payload_motion.py plots it (figures sq+ and sq-): move_table has one
-row per square (kind 2, its start and end as the out times), tcp_trace is the
-arm's pose and speed, and pick_table adds each square's lift and lower times.
-/sync: move*10 + 5 lift starts, 6 lifted, 1 square starts, 2 square ends,
+row per path (kind 2 square / 3 circle, its start and end as the out times),
+tcp_trace is the arm's pose and speed, and pick_table adds each path's lift and
+lower times. Figures sq+/sq- and ci+/ci-.
+/sync: move*10 + 5 lift starts, 6 lifted, 1 path starts, 2 path ends,
 7 lowering starts, 8 set down; 0 baseline.
 """
 
@@ -52,16 +59,23 @@ LIFT_SPEED = 0.05      # m/s, lifting and lowering with the object on
 LIFT_ACC = 0.25
 SET_DOWN_SPEED = 0.02  # last part of the lower, so the object lands gently
 SET_DOWN_LAST = 0.010  # m
-PICK_COLUMNS = ("index, sign (+1 counter-clockwise, -1 clockwise), acc, "
-                "t_lift_start, t_lifted, t_square_start, t_square_end, "
+SHAPES = {"square": ("sq",), "circle": ("ci",), "both": ("sq", "ci")}
+PICK_COLUMNS = ("index, kind (2 square, 3 circle), sign (+1 counter-clockwise, "
+                "-1 clockwise), acc, "
+                "t_lift_start, t_lifted, t_path_start, t_path_end, "
                 "t_lower_start, t_set_down")
 
 
 def plan(args):
+    """(shape, sign, speed, acc) in run order: per acceleration, each shape
+    counter-clockwise then clockwise."""
+    shapes = SHAPES[args.shape]
     if args.rehearse:
-        return [(sign, pm.REHEARSE_SPEED, pm.REHEARSE_ACC) for sign in (1.0, -1.0)]
+        return [(shape, sign, pm.REHEARSE_SPEED, pm.REHEARSE_ACC)
+                for shape in shapes for sign in (1.0, -1.0)]
     accs = pm.parse_list(args.accs, "--accs")
-    return [(sign, args.speed, acc) for acc in accs for sign in (1.0, -1.0)]
+    return [(shape, sign, args.speed, acc) for acc in accs
+            for shape in shapes for sign in (1.0, -1.0)]
 
 
 def validate(args):
@@ -91,19 +105,41 @@ def side_seconds(side, speed, acc):
     return 2.0 * peak / acc + cruise
 
 
+def path_length(shape, side):
+    """Length of one profiled segment: a square side, or the whole circle."""
+    return side if shape == "sq" else np.pi * side
+
+
+def path_seconds(shape, side, speed, acc):
+    if shape == "sq":
+        return 4.0 * side_seconds(side, speed, acc)
+    return side_seconds(np.pi * side, speed, acc) + pm.SERVO_TAIL
+
+
+def circle_points(above, sign, side, count=721):
+    move = {"sign": sign}
+    ns = argparse.Namespace(distance=side)
+    return [pm.circle_point(list(above), move, ns, s)
+            for s in np.linspace(0.0, np.pi * side, count)]
+
+
 def print_plan(steps, args):
     total = 0.0
     lift_s = args.lift / LIFT_SPEED + 1.0
-    print("Pick point, lift %.0f mm, square of side %.0f mm toward +x/+y."
-          % (args.lift * 1e3, args.side * 1e3))
-    for index, (sign, speed, acc) in enumerate(steps):
-        peak, cruise = pm.profile(args.side, speed, acc)
-        print("  %d  %s  %3.0f mm/s  %.2f m/s^2   peak %3.0f mm/s, %.2f s steady "
-              "per side%s" % (index, "sq+" if sign > 0 else "sq-", speed * 1e3,
-                              acc, peak * 1e3, cruise, pm.cruise_note(cruise)))
+    print("Pick point, lift %.0f mm; square of side %.0f mm toward +x/+y, circle "
+          "%.0f mm across toward +x." % (args.lift * 1e3, args.side * 1e3,
+                                          args.side * 1e3))
+    for index, (shape, sign, speed, acc) in enumerate(steps):
+        peak, cruise = pm.profile(path_length(shape, args.side), speed, acc)
+        what = ("per side" if shape == "sq" else
+                "round the circle, %.2f m/s^2 toward the centre"
+                % (peak * peak / (args.side / 2.0)))
+        print("  %-2d %s%s  %3.0f mm/s  %.2f m/s^2   peak %3.0f mm/s, %.2f s steady "
+              "%s%s" % (index, shape, "+" if sign > 0 else "-", speed * 1e3, acc,
+                        peak * 1e3, cruise, what, pm.cruise_note(cruise)))
         total += (args.settle + 2 * lift_s + 2 * args.hold
-                  + 4 * side_seconds(args.side, speed, acc))
-    print("%d squares, about %.1f min." % (len(steps), total / 60.0))
+                  + path_seconds(shape, args.side, speed, acc))
+    print("%d paths, about %.1f min." % (len(steps), total / 60.0))
 
 
 def load_pick():
@@ -171,7 +207,7 @@ def main(args):
             args.tcp_columns = pm.TCP_COLUMNS
         args.move_table = np.array(move_rows) if move_rows else np.zeros((0, 10))
         args.move_columns = pm.MOVE_COLUMNS
-        args.pick_table = np.array(pick_rows) if pick_rows else np.zeros((0, 9))
+        args.pick_table = np.array(pick_rows) if pick_rows else np.zeros((0, 10))
         args.pick_columns = PICK_COLUMNS
         args.pick_point = np.asarray(pick if pick is not None else [])
         file_help.saveDataParams(
@@ -188,6 +224,10 @@ def main(args):
         try:
             if rtde_help is not None:
                 try:
+                    rtde_help.rtde_c.servoStop(2.0)
+                except Exception:
+                    pass
+                try:
                     rtde_help.rtde_c.stopL(1.0)
                     time.sleep(0.2)
                 except Exception as exc:
@@ -196,7 +236,7 @@ def main(args):
                     try:
                         here = rtde_help.rtde_r.getActualTCPPose()
                         if here[2] > pick[2] + 0.002:
-                            # Across at the current height (inside the square's
+                            # Across at the current height (inside the path's
                             # plane), then down onto the table.
                             print("  setting the object back down at the pick point.")
                             move_to([pick[0], pick[1], here[2]], LIFT_SPEED, LIFT_ACC)
@@ -232,10 +272,12 @@ def main(args):
                 jog_speed=args.jog_speed, jog_acc=args.jog_acc)
             print()
             print("Jog the cup down onto the object's sealing face (vacuum off),")
-            print("centred, just touching. The square then runs %.0f mm toward"
+            print("centred, just touching. The path then runs %.0f mm toward +x"
                   % (args.side * 1e3))
-            print("+x and +y from here, %.0f mm up: keep that area clear."
-                  % (args.lift * 1e3))
+            print("and from %.0f mm toward -y to %.0f mm toward +y, %.0f mm up: keep"
+                  % (args.side / 2e-3 if args.shape != "square" else 0.0,
+                     args.side * 1e3, args.lift * 1e3))
+            print("that area clear.")
             print("(The jog's own text says 'apex': here it means the pick point.)")
             pick = sweep.jog_to_apex(rtde_help, guess, orientation, jog)
             save_pick(pick)
@@ -247,12 +289,17 @@ def main(args):
             print("Saved pick point x=%.4f y=%.4f z=%.4f." % tuple(pick))
         pick = np.asarray(pick, dtype=float)
         above = pick + [0.0, 0.0, args.lift]
-        for sign, _, _ in steps:
-            for point in corners(above, sign, args.side):
+        for shape, sign, _, _ in steps:
+            points = (corners(above, sign, args.side) if shape == "sq"
+                      else circle_points(above, sign, args.side))
+            for point in points:
                 offset = np.asarray(point) - pick
-                if (np.any(offset[:2] < -1e-9) or np.any(offset[:2] > args.side + 1e-9)
+                low = -args.side / 2.0 if shape == "ci" else 0.0
+                if (offset[0] < -1e-9 or offset[0] > args.side + 1e-9
+                        or offset[1] < low - 1e-9 or offset[1] > args.side + 1e-9
                         or abs(offset[2] - args.lift) > 1e-9):
-                    raise ValueError("a square corner falls outside the planned area")
+                    raise ValueError("a %s point falls outside the planned area"
+                                     % ("square" if shape == "sq" else "circle"))
 
         if record:
             file_help = fileSaveHelp()
@@ -282,15 +329,15 @@ def main(args):
             logging = True
             publish(0, pm.EVENT_BASELINE)
         else:
-            print("\nRehearsal: no object, nothing recorded, squares at %.0f mm/s. "
+            print("\nRehearsal: no object, nothing recorded, paths at %.0f mm/s. "
                   "Watch the space; hand on the e-stop." % (pm.REHEARSE_SPEED * 1e3))
             input("Press <Enter> to start.")
         recorder = pm.TcpRecorder(rtde_help.rtde_r)
         recorder.start()
 
         started = time.monotonic()
-        for index, (sign, speed, acc) in enumerate(steps):
-            name = "sq+" if sign > 0 else "sq-"
+        for index, (shape, sign, speed, acc) in enumerate(steps):
+            name = shape + ("+" if sign > 0 else "-")
             print("  [%d/%d] %s at %.0f mm/s, %.1f m/s^2 (%.0f s in)"
                   % (index + 1, len(steps), name, speed * 1e3, acc,
                      time.monotonic() - started))
@@ -303,17 +350,25 @@ def main(args):
             time.sleep(args.hold)
             times.append(time.time())
             publish(index, pm.EVENT_OUT_START)
-            for point in corners(above, sign, args.side):
-                move_to(point, speed, acc)
+            if shape == "sq":
+                for point in corners(above, sign, args.side):
+                    move_to(point, speed, acc)
+            else:
+                move = {"sign": sign}
+                ns = argparse.Namespace(distance=args.side)
+                pm.stream_path(rtde_help.rtde_c,
+                               lambda s: pm.circle_point(list(above), move, ns, s) + rotvec,
+                               np.pi * args.side, speed, acc)
             times.append(time.time())
             publish(index, pm.EVENT_OUT_END)
-            expected = 4.0 * side_seconds(args.side, speed, acc)
+            expected = path_seconds(shape, args.side, speed, acc)
             took = times[3] - times[2]
             time.sleep(0.1)
             peak = pm.peak_speed(recorder.rows, times[2], times[3] + 0.1, 0)
-            planned = pm.profile(args.side, speed, acc)[0] * 1e3
-            print("      square took %.2f s (plan %.2f s), peak %.0f mm/s (plan %.0f)"
-                  % (took, expected, peak if peak is not None else float("nan"), planned))
+            planned = pm.profile(path_length(shape, args.side), speed, acc)[0] * 1e3
+            print("      %s took %.2f s (plan %.2f s), peak %.0f mm/s (plan %.0f)"
+                  % (name, took, expected, peak if peak is not None else float("nan"),
+                     planned))
             if (not 0.75 * expected <= took <= 1.3 * expected + 0.3
                     or (peak is not None and not 0.75 * planned <= peak <= 1.25 * planned)):
                 print("  WARNING: %s did not move as planned (see the line above)." % name)
@@ -323,9 +378,10 @@ def main(args):
             set_down()
             times.append(time.time())
             publish(index, EVENT_SET_DOWN)
-            move_rows.append([index, pm.KIND_SQUARE, 2, sign, speed, acc,
+            kind = pm.KIND_SQUARE if shape == "sq" else pm.KIND_CIRCLE
+            move_rows.append([index, kind, 2, sign, speed, acc,
                               times[2], times[3], times[3], times[3]])
-            pick_rows.append([index, sign, acc] + times)
+            pick_rows.append([index, kind, sign, acc] + times)
 
         time.sleep(args.settle)
         if record:
@@ -334,7 +390,7 @@ def main(args):
             logging = False
             time.sleep(0.2)
             save("complete")
-            print("============ Pick-square run complete.")
+            print("============ Pick-and-move run complete.")
         else:
             print("============ Rehearsal complete.")
         print("The cup is on the object at the pick point. Turn the vacuum off, "
@@ -370,12 +426,16 @@ def build_parser():
                         help="whole sequence slowly, no object, nothing recorded")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the plan and stop; no robot needed")
+    parser.add_argument("--shape", choices=sorted(SHAPES), default="square",
+                        help="square, circle, or both (square pair then circle "
+                        "pair at each acceleration)")
     parser.add_argument("--speed", type=float, default=0.10,
-                        help="square speed (m/s)")
+                        help="path speed (m/s)")
     parser.add_argument("--accs", type=str, default="1,2,3",
-                        help="square accelerations (m/s^2), one sq+ and sq- each")
+                        help="accelerations (m/s^2), one + and - path each")
     parser.add_argument("--side", type=float, default=0.15,
-                        help="square side (m), max %.2f" % MAX_SIDE)
+                        help="square side and circle diameter (m), max %.2f"
+                        % MAX_SIDE)
     parser.add_argument("--lift", type=float, default=0.05,
                         help="how high to lift the object off the table (m)")
     parser.add_argument("--settle", type=float, default=3.0,
