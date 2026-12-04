@@ -7,7 +7,7 @@
 For each run (one object mass) it writes:
   <run>_overview.png       the whole run: every chamber, the arm's speed, and
                            each move's name, to see drift and any seal loss
-  <run>_<move>.png         one figure per move direction (x+, x-, ..., rz-):
+  <run>_<move>.png         one figure per move (x+ ... z-, sq+/sq- square, ci+/ci- circle, rx+ ... rz-):
                            a grid of speed (rows) x acceleration (columns),
                            each cell the chambers' pressure change during the
                            move with the arm's speed below it
@@ -32,7 +32,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from curvature_classifier import column, read_table
 
 MOVE_NAMES = ("x+", "x-", "y+", "y-", "z+", "z-",
+              "sq+", "sq-", "ci+", "ci-",
               "rx+", "rx-", "ry+", "ry-", "rz+", "rz-")
+ROTATION = 1   # move_table kind for tilts/twists; 0 linear, 2 square, 3 circle
 # Categorical slots 1-4 of the reference palette, fixed order: chamber 1 is
 # always blue whatever the run.
 CHAMBER_COLORS = ("#257de0", "#f47230", "#00b894", "#f2a600")
@@ -81,7 +83,7 @@ def speed_of(run, kind):
     tcp = run["tcp"]
     if tcp.size == 0:
         return np.zeros(0), np.zeros(0)
-    if kind == 0:
+    if kind != ROTATION:
         return tcp[:, 0], np.linalg.norm(tcp[:, 13:16], axis=1) * 1e3
     return tcp[:, 0], np.degrees(np.linalg.norm(tcp[:, 16:19], axis=1))
 
@@ -106,7 +108,12 @@ def ramps(t, v):
 
 def move_name(row):
     kind, axis, sign = int(row[1]), int(row[2]), row[3]
-    return ("r" if kind else "") + "xyz"[axis] + ("+" if sign > 0 else "-")
+    end = "+" if sign > 0 else "-"
+    if kind == 2:
+        return "sq" + end
+    if kind == 3:
+        return "ci" + end
+    return ("r" if kind == ROTATION else "") + "xyz"[axis] + end
 
 
 def cut(run, row):
@@ -185,9 +192,9 @@ def direction_figure(run, name, rows, out, plt):
     spread = max(np.nanmax(np.abs(dp)) for _, (_, dp) in cuts.values())
     limit = max(spread * 1.1, 5.0)
     t_max = max(t[-1] for _, (t, _) in cuts.values())
-    v_max = max(r[4] for r in rows) * (1e3 if kind == 0 else 1.0)
+    v_max = max(r[4] for r in rows) * (1e3 if kind != ROTATION else 1.0)
     t_all, v_all = speed_of(run, kind)
-    unit = "mm/s" if kind == 0 else "deg/s"
+    unit = "mm/s" if kind != ROTATION else "deg/s"
 
     fig = plt.figure(figsize=(3.6 * len(accs) + 0.6, 2.5 * len(speeds) + 0.8))
     outer = fig.add_gridspec(len(speeds), len(accs), hspace=0.45, wspace=0.18)
@@ -203,8 +210,8 @@ def direction_figure(run, name, rows, out, plt):
             ax_v.set_ylim(0, v_max * 1.15)
             ax_p.set_xlim(-PRE, t_max)
             plt.setp(ax_p.get_xticklabels(), visible=False)
-            speed_txt = ("%.0f mm/s" % (speed * 1e3)) if kind == 0 else ("%.0f deg/s" % speed)
-            acc_txt = ("%.1f m/s²" % acc) if kind == 0 else ("%.0f deg/s²" % acc)
+            speed_txt = ("%.0f mm/s" % (speed * 1e3)) if kind != ROTATION else ("%.0f deg/s" % speed)
+            acc_txt = ("%.1f m/s²" % acc) if kind != ROTATION else ("%.0f deg/s²" % acc)
             ax_p.set_title("%s, %s" % (speed_txt, acc_txt), fontsize=8,
                            color=TEXT, loc="left")
             if (speed, acc) not in cuts:
@@ -231,7 +238,8 @@ def direction_figure(run, name, rows, out, plt):
     fig.suptitle("%s, move %s" % (title_of(run), name), color=TEXT,
                  fontsize=11, x=0.01, ha="left", y=1.0)
     fig.text(0.01, 0.965, "Chamber pressure change from the 0.5 s before the "
-             "move (out, hold, back). Grey bands: speeding up / slowing down.",
+             "move (out, hold, back; squares and circles end where they start). "
+             "Grey bands: speeding up / slowing down.",
              color=TEXT_2, fontsize=8, ha="left")
     if handles:
         fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.01, 0.955),
@@ -249,9 +257,9 @@ def summary(run):
     for row in run["moves"]:
         piece = cut(run, row)
         kind = int(row[1])
-        speed = "%5.0f %s" % (row[4] * 1e3 if kind == 0 else row[4],
-                              "mm/s " if kind == 0 else "deg/s")
-        acc = "%5.1f %s" % (row[5], "m/s2 " if kind == 0 else "deg/s2")
+        speed = "%5.0f %s" % (row[4] * 1e3 if kind != ROTATION else row[4],
+                              "mm/s " if kind != ROTATION else "deg/s")
+        acc = "%5.1f %s" % (row[5], "m/s2 " if kind != ROTATION else "deg/s2")
         if piece is None:
             print("  %-5s %s %s  (no pressure in window)" % (move_name(row), speed, acc))
             continue

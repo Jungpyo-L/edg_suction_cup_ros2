@@ -6,10 +6,11 @@ The vacuum and the object are yours: the script brings the cup to the start
 point, waits while you switch the vacuum on and press the object on, and then
 only moves the arm.
 
-Every move goes out from one jogged start point and straight back to it. A
-straight move between two points of a box stays inside the box, so the arm
-never leaves start +/- --distance on any axis, and a rotation turns the tool
-about its own point without moving it. Jog the start point once (no object on),
+Every move starts and ends at one jogged start point, and every point of it is
+checked to lie within start +/- --distance on each axis before the arm moves.
+Straight moves go out and back; a square runs its four sides in the
+horizontal plane; a circle runs one loop through the start point; a rotation
+turns the tool about its own point without moving it. Jog the start point once (no object on),
 watch the --rehearse pass trace every move slowly, then run for real:
 
     ros2 run suction_cup payload_motion_experiment.py --jog --rehearse
@@ -18,8 +19,12 @@ watch the --rehearse pass trace every move slowly, then run for real:
 
 One move per condition: each of --moves at each speed in --speeds (and each
 acceleration in --accs), slowest first, so a weak seal shows up on the gentlest
-moves. Linear moves run along the robot base axes; rx/ry tilt the tool about
-the base x/y axes and rz twists it about the vertical, all about the TCP.
+moves. Linear moves run along the robot base axes; sq+/sq- run a horizontal
+square of side --distance (counter-clockwise / clockwise seen from above,
+stopping at each corner); ci+/ci- run one horizontal circle of diameter
+--distance at constant speed between a speed-up and a slow-down; rx/ry tilt the
+tool about the base x/y axes and rz twists it about the vertical, all about the
+TCP. Squares and circles use the linear speeds and accelerations.
 
 The .mat holds the usual topics plus:
   tcp_trace   time, actual TCP pose (6), actual TCP speed (6), target TCP speed
@@ -70,10 +75,15 @@ APPROACH_SPEED = 0.05
 APPROACH_ACC = 0.25
 
 MOVE_NAMES = ("x+", "x-", "y+", "y-", "z+", "z-",
+              "sq+", "sq-", "ci+", "ci-",
               "rx+", "rx-", "ry+", "ry-", "rz+", "rz-")
-MOVE_COLUMNS = ("index, kind (0 linear, 1 rotation), axis (0 x, 1 y, 2 z), "
-                "sign, speed (m/s or deg/s), acc (m/s^2 or deg/s^2), "
-                "t_out_start, t_out_end, t_back_start, t_back_end")
+KIND_LINEAR, KIND_ROTATION, KIND_SQUARE, KIND_CIRCLE = 0, 1, 2, 3
+MOVE_COLUMNS = ("index, kind (0 linear, 1 rotation, 2 square, 3 circle), axis "
+                "(0 x, 1 y, 2 z; 2 for square/circle), sign (square/circle: +1 "
+                "counter-clockwise, -1 clockwise seen from above), speed (m/s or "
+                "deg/s), acc (m/s^2 or deg/s^2), "
+                "t_out_start, t_out_end, t_back_start, t_back_end (square and "
+                "circle end where they start: back times equal t_out_end)")
 TCP_COLUMNS = ("t, x, y, z, rx, ry, rz, vx, vy, vz, wx, wy, wz, "
                "target vx, vy, vz, wx, wy, wz")
 
@@ -105,7 +115,8 @@ def plan_moves(args):
     then --moves in the order given. Each is a dict the runner and the move
     table both read."""
     moves = parse_moves(args.moves)
-    linear = [m for m in moves if not m.startswith("r")]
+    linear = [m for m in moves if m[0] in "xyz"]
+    paths = [m for m in moves if m[:2] in ("sq", "ci")]
     rotary = [m for m in moves if m.startswith("r")]
     if args.rehearse:
         lin_conditions = [(REHEARSE_SPEED, REHEARSE_ACC)]
@@ -120,6 +131,12 @@ def plan_moves(args):
         for name in linear:
             plan.append(dict(name=name, kind=0, axis="xyz".index(name[0]),
                              sign=1.0 if name[1] == "+" else -1.0,
+                             speed=speed, acc=acc))
+    for speed, acc in lin_conditions:
+        for name in paths:
+            plan.append(dict(name=name,
+                             kind=KIND_SQUARE if name.startswith("sq") else KIND_CIRCLE,
+                             axis=2, sign=1.0 if name[2] == "+" else -1.0,
                              speed=speed, acc=acc))
     for speed, acc in rot_conditions:
         for name in rotary:
@@ -171,13 +188,20 @@ def profile(distance, speed, acc):
     return speed, (distance - ramp) / speed
 
 
+def segment(move, args):
+    """Length of one profiled segment of a move: m, or deg for rotations."""
+    if move["kind"] == KIND_ROTATION:
+        return args.angle
+    if move["kind"] == KIND_CIRCLE:
+        return math.pi * args.distance
+    return args.distance
+
+
 def move_seconds(move, args):
-    if move["kind"] == 0:
-        distance, speed, acc = args.distance, move["speed"], move["acc"]
-    else:
-        distance, speed, acc = args.angle, move["speed"], move["acc"]
-    peak, cruise = profile(distance, speed, acc)
-    return 2.0 * peak / acc + cruise
+    """Time for the out part of a move (the whole of a square or circle)."""
+    peak, cruise = profile(segment(move, args), move["speed"], move["acc"])
+    one = 2.0 * peak / move["acc"] + cruise
+    return 4.0 * one if move["kind"] == KIND_SQUARE else one
 
 
 # Rotations are streamed with servoL along a profile computed here: moveL
@@ -206,6 +230,41 @@ def travelled(t, total, speed, acc):
     return total - 0.5 * acc * left * left
 
 
+def stream_path(rtde_c, pose_at, total, speed, acc):
+    """Send pose_at(s) 125 times a second while s follows a trapezoid profile
+    from 0 to total, then hold the end pose briefly so the servo settles."""
+    peak, cruise = profile(total, speed, acc)
+    end = 2.0 * peak / acc + cruise
+    steps = int(math.ceil((end + SERVO_TAIL) / SERVO_DT))
+    try:
+        for step in range(steps + 1):
+            period = rtde_c.initPeriod()
+            pose = pose_at(travelled(step * SERVO_DT, total, speed, acc))
+            rtde_c.servoL(pose, 0.5, 0.5, SERVO_DT, SERVO_LOOKAHEAD, SERVO_GAIN)
+            rtde_c.waitPeriod(period)
+    finally:
+        rtde_c.servoStop(2.0)
+
+
+def circle_point(start, move, args, s):
+    """Position s metres along the circle, which passes through the start point
+    and has its centre --distance/2 along +x from it."""
+    radius = args.distance / 2.0
+    theta = math.pi + move["sign"] * s / radius
+    return [start[0] + radius + radius * math.cos(theta),
+            start[1] + radius * math.sin(theta), start[2]]
+
+
+def square_corners(start, move, args):
+    """The square's corners in order, starting and ending at the start point:
+    +x first (counter-clockwise) or +y first (clockwise), seen from above."""
+    d = args.distance
+    x, y, z = start
+    if move["sign"] > 0:
+        return [[x + d, y, z], [x + d, y + d, z], [x, y + d, z], [x, y, z]]
+    return [[x, y + d, z], [x + d, y + d, z], [x + d, y, z], [x, y, z]]
+
+
 def stream_rotation(rtde_c, from_pose, to_pose, speed_deg, acc_deg):
     """Turn the tool about its own point from one pose to another, sending the
     pose 125 times a second so the angular speed and acceleration are exactly
@@ -216,20 +275,10 @@ def stream_rotation(rtde_c, from_pose, to_pose, speed_deg, acc_deg):
     if total < 1e-9:
         return
     axis = turn.as_rotvec() / total
-    speed, acc = np.radians(speed_deg), np.radians(acc_deg)
-    peak, cruise = profile(total, speed, acc)
-    end = 2.0 * peak / acc + cruise
-    steps = int(math.ceil((end + SERVO_TAIL) / SERVO_DT))
-    try:
-        for step in range(steps + 1):
-            period = rtde_c.initPeriod()
-            angle = travelled(step * SERVO_DT, total, speed, acc)
-            pose = list(from_pose[:3]) + list(
-                (R.from_rotvec(axis * angle) * r0).as_rotvec())
-            rtde_c.servoL(pose, 0.5, 0.5, SERVO_DT, SERVO_LOOKAHEAD, SERVO_GAIN)
-            rtde_c.waitPeriod(period)
-    finally:
-        rtde_c.servoStop(2.0)
+    stream_path(rtde_c,
+                lambda angle: list(from_pose[:3]) + list(
+                    (R.from_rotvec(axis * angle) * r0).as_rotvec()),
+                total, np.radians(speed_deg), np.radians(acc_deg))
 
 
 def peak_speed(rows, t_from, t_to, kind):
@@ -240,7 +289,7 @@ def peak_speed(rows, t_from, t_to, kind):
     data = np.array([r for r in rows if t_from <= r[0] <= t_to])
     if data.size == 0:
         return None
-    if kind == 0:
+    if kind != KIND_ROTATION:
         return float(np.max(np.linalg.norm(data[:, 7:10], axis=1)) * 1e3)
     return float(np.degrees(np.max(np.linalg.norm(data[:, 10:13], axis=1))))
 
@@ -265,18 +314,24 @@ def print_plan(plan, args):
           "the TCP." % (args.distance * 1e3, args.angle))
     print("  #   move  speed          acc              peak     cruise")
     for index, move in enumerate(plan):
-        if move["kind"] == 0:
-            peak, cruise = profile(args.distance, move["speed"], move["acc"])
-            print("  %-3d %-5s %5.0f mm/s     %5.2f m/s^2       %5.0f mm/s  %4.2f s%s"
+        if move["kind"] != KIND_ROTATION:
+            peak, cruise = profile(segment(move, args), move["speed"], move["acc"])
+            extra = ""
+            if move["kind"] == KIND_SQUARE:
+                extra = "  (each side)"
+            elif move["kind"] == KIND_CIRCLE:
+                extra = "  (%.2f m/s^2 toward the centre)" % (
+                    peak * peak / (args.distance / 2.0))
+            print("  %-3d %-5s %5.0f mm/s     %5.2f m/s^2       %5.0f mm/s  %4.2f s%s%s"
                   % (index, move["name"], move["speed"] * 1e3, move["acc"],
-                     peak * 1e3, cruise,
-                     cruise_note(cruise)))
+                     peak * 1e3, cruise, cruise_note(cruise), extra))
         else:
             peak, cruise = profile(args.angle, move["speed"], move["acc"])
             print("  %-3d %-5s %5.0f deg/s    %5.0f deg/s^2     %5.1f deg/s  %4.2f s%s"
                   % (index, move["name"], move["speed"], move["acc"], peak,
                      cruise, cruise_note(cruise)))
-        total += 2.0 * (move_seconds(move, args) + args.hold) + args.settle
+        legs = 1.0 if move["kind"] in (KIND_SQUARE, KIND_CIRCLE) else 2.0
+        total += legs * (move_seconds(move, args) + args.hold) + args.settle
     print("%d moves, about %.1f min." % (len(plan), total / 60.0))
 
 
@@ -285,7 +340,19 @@ def target_pose(start, base_rotation, move, args):
     leave the box around the start point."""
     position = np.array(start, dtype=float)
     rotation = base_rotation
-    if move["kind"] == 0:
+    if move["kind"] in (KIND_SQUARE, KIND_CIRCLE):
+        # Ends where it starts; check every point it passes through.
+        if move["kind"] == KIND_SQUARE:
+            points = np.array(square_corners(start, move, args))
+        else:
+            length = math.pi * args.distance
+            points = np.array([circle_point(start, move, args, s)
+                               for s in np.linspace(0.0, length, 721)])
+        if np.any(np.abs(points - np.asarray(start)) > args.distance + 1e-9):
+            raise ValueError("move %s would leave the box around the start point."
+                             % move["name"])
+        return list(position) + list(rotation.as_rotvec())
+    if move["kind"] == KIND_LINEAR:
         position[move["axis"]] += move["sign"] * args.distance
     else:
         # Pre-multiplied: about the base axis, through the TCP.
@@ -536,16 +603,24 @@ def main(args):
         started = time.monotonic()
         for index, (move, target) in enumerate(zip(plan, targets)):
             speed, acc = move["speed"], move["acc"]
-            if move["kind"] == 0:
+            closed = move["kind"] in (KIND_SQUARE, KIND_CIRCLE)
+            if move["kind"] != KIND_ROTATION:
                 desc = "%.0f mm/s, %.2f m/s^2" % (speed * 1e3, acc)
             else:
                 desc = "%.0f deg/s, %.0f deg/s^2" % (speed, acc)
 
             def go(to_pose, from_pose):
-                if move["kind"] == 0:
+                if move["kind"] == KIND_LINEAR:
                     rtde_help.rtde_c.moveL(to_pose, speed, acc, False)
-                else:
+                elif move["kind"] == KIND_ROTATION:
                     stream_rotation(rtde_help.rtde_c, from_pose, to_pose, speed, acc)
+                elif move["kind"] == KIND_SQUARE:
+                    for corner in square_corners(start, move, args):
+                        rtde_help.rtde_c.moveL(corner + home[3:], speed, acc, False)
+                else:
+                    stream_path(rtde_help.rtde_c,
+                                lambda s: circle_point(start, move, args, s) + home[3:],
+                                math.pi * args.distance, speed, acc)
             if args.step:
                 input("  [%d/%d] %s at %s - <Enter> to move"
                       % (index + 1, len(plan), move["name"], desc))
@@ -564,14 +639,15 @@ def main(args):
             # Check the move against its plan: how long it took and how fast
             # the arm actually went. Either far off means the controller did
             # not move as asked - stop and look before recording.
-            expected = move_seconds(move, args) + (SERVO_TAIL if move["kind"] else 0.0)
+            streamed = move["kind"] in (KIND_ROTATION, KIND_CIRCLE)
+            expected = move_seconds(move, args) + (SERVO_TAIL if streamed else 0.0)
             took = row[7] - row[6]
-            planned = profile(args.distance if move["kind"] == 0 else args.angle,
-                              speed, acc)[0] * (1e3 if move["kind"] == 0 else 1.0)
+            planned = profile(segment(move, args), speed, acc)[0] * (
+                1.0 if move["kind"] == KIND_ROTATION else 1e3)
             time.sleep(0.1)
             measured = peak_speed(recorder.rows if recorder else [], row[6], row[7] + 0.1,
                                   move["kind"])
-            unit = "mm/s" if move["kind"] == 0 else "deg/s"
+            unit = "deg/s" if move["kind"] == KIND_ROTATION else "mm/s"
             if measured is not None:
                 print("      took %.2f s (plan %.2f s), peak %.1f %s (plan %.1f)"
                       % (took, expected, measured, unit, planned))
@@ -580,12 +656,16 @@ def main(args):
             if off_time or off_speed:
                 print("  WARNING: %s did not move as planned (see the line above)."
                       % move["name"])
-            time.sleep(args.hold)
-            row.append(time.time())
-            publish(index, EVENT_BACK_START)
-            go(home, target)
-            row.append(time.time())
-            publish(index, EVENT_BACK_END)
+            if closed:
+                # Already back at the start: no return leg.
+                row += [row[7], row[7]]
+            else:
+                time.sleep(args.hold)
+                row.append(time.time())
+                publish(index, EVENT_BACK_START)
+                go(home, target)
+                row.append(time.time())
+                publish(index, EVENT_BACK_END)
             move_rows.append(row)
             time.sleep(args.hold)
 
