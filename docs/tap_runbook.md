@@ -257,10 +257,15 @@ Records the chamber pressures while the cup holds an object and the arm moves.
 You switch the vacuum on and press the object on; the script only moves the
 arm. Startup is the same two terminals as section 2.
 
-**Where it can move.** Every move goes out from one jogged start point and
-straight back: linear moves of `--distance` (150 mm) along base ±x, ±y, ±z, and
-tilts (rx, ry) and twists (rz) of `--angle` (15°) about the TCP. The arm never
-leaves start ±distance on any axis. Hard limits in the script: 150 mm, 30°,
+**Where it can move.** Every move starts and ends at one jogged start point:
+linear moves of `--distance` (150 mm) out along base ±x, ±y, ±z and back; a
+horizontal square of side 150 mm (`sq+` counter-clockwise from above, `sq-`
+clockwise, stopping at each corner); one horizontal circle 150 mm across
+through the start point (`ci+`/`ci-`, constant speed between a speed-up and a
+slow-down); and tilts (rx, ry) and twists (rz) of `--angle` (15°) about the
+TCP. Every point of every move is checked to lie within start ±distance on
+each axis before the arm moves. Squares and circles stay on the +x side of the
+start point (x 0 to +150 mm, y -75 to +150 mm). Hard limits in the script: 150 mm, 30°,
 0.5 m/s, 3 m/s², 90 °/s, 180 °/s².
 
 1. Jog the start point with **no object on** and rehearse every move slowly
@@ -288,10 +293,29 @@ ros2 run suction_cup payload_motion_experiment.py --mass 200
 4. At the end the arm stays at the start point with the object on. Hold the
    object, turn the vacuum off, then run `go_home.py`.
 
-Default plan: 6 linear moves at 50, 100 and 150 mm/s, each at 0.5, 1 and 2
-m/s², then 6 rotations at 5, 10 and 20 °/s (120 °/s²): 72 moves, about 12 min
-per object. Slowest first, so a weak seal shows on the gentlest moves. Each
-move has a 2 s pause before and after (`--settle`, `--hold`).
+Default plan: 6 linear moves, 2 squares and 2 circles at 50, 100 and 150
+mm/s, each at 0.5, 1 and 2 m/s², then 6 rotations at 5, 10 and 20 °/s
+(120 °/s²): 108 moves, about 18 min per object. Slowest first, so a weak seal
+shows on the gentlest moves. Each move has a 2 s pause before and after
+(`--settle`, `--hold`).
+
+| Option | Use |
+|---|---|
+| `--mass 200` | object mass in grams (required; goes in the file name) |
+| `--label box` | extra text for the file name |
+| `--moves sq+,sq-,ci+,ci-` | only these moves (`x+ x- y+ y- z+ z- sq+ sq- ci+ ci- rx+ rx- ry+ ry- rz+ rz-`) |
+| `--speeds 0.05,0.1` | linear, square and circle speeds (m/s) |
+| `--accs 0.5,1,2` | their accelerations (m/s²); several give an acceleration sweep |
+| `--rot-speeds 5,10,20` / `--rot-acc 120` | rotation speeds (°/s) and acceleration (°/s²) |
+| `--distance 0.10` / `--angle 10` | shorter moves, smaller square and circle, smaller tilts |
+| `--step` | wait for Enter before every move |
+| `--jog` | re-jog the start point (saved in `~/.ros/suction_cup_payload_start.json`) |
+
+Rotations and circles are streamed to the arm at 125 Hz (servoL) along a
+profile the script computes; straight moves and square sides use moveL, which
+ignored the speed of a pure rotation (2026-12-04 rehearsal). Every move,
+rehearsal included, prints how long it took and its measured peak speed against
+the plan; a `WARNING` line means stop and check before recording.
 
 Ctrl-C stops the move, eases back to the start point (object still on) and
 saves what was recorded.
@@ -309,7 +333,7 @@ python3 ml/plot_payload_motion.py ~/EDG_Experiment/*/DataLog_*Payload_motion*.ma
 ```
 
 It writes `<run>_overview.png` (the whole run: every chamber and the arm's
-speed, for drift and seal loss) and one `<run>_<move>.png` per direction (a
+speed, for drift and seal loss) and one `<run>_<move>.png` per move type (a
 grid of speed rows by acceleration columns; each cell is the pressure change
 during that move with the speed profile below it, grey bands where the speed
 is changing, one y range per figure). It also prints each move's peak pressure
