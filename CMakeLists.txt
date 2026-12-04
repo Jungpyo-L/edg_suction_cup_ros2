@@ -24,6 +24,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   src/ft_monitor.py
   src/go_home.py
   src/payload_motion_experiment.py
+  src/pick_square_experiment.py
   src/sweep_queue.py
   src/predict_curvature.py
   src/predict_at_points.py

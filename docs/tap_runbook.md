@@ -342,6 +342,33 @@ change per chamber.
 Start with light objects (100-200 g) with a smooth, flat, airtight top and the
 mass centred under the cup, and tie a slack tether.
 
+### Pick up, square, set down: `pick_square_experiment.py`
+
+The object starts on the table. Jog the cup down onto its sealing face once
+(vacuum off, centred, just touching; the pick point is saved). For each
+acceleration in `--accs` (default 1, 2, 3 m/s²) the arm lifts the object
+`--lift` (50 mm), runs a horizontal square of side `--side` (150 mm) at
+`--speed` (100 mm/s) counter-clockwise from above, sets it back down, settles
+3 s, lifts, runs the square clockwise and sets it down: 6 squares, about 2 min.
+The square runs toward +x and +y from the pick point; keep that area clear.
+
+```bash
+ros2 run suction_cup pick_square_experiment.py --jog --rehearse
+```
+```bash
+ros2 run suction_cup pick_square_experiment.py --mass 400 --dry-run
+```
+```bash
+ros2 run suction_cup pick_square_experiment.py --mass 400
+```
+
+The arm comes down onto the object and waits: vacuum on, wait for the seal,
+Enter. At the end the cup is on the object at the pick point: vacuum off, then
+`go_home.py`. Ctrl-C sets the object back down at the pick point and saves.
+The `.mat` plots with `ml/plot_payload_motion.py` (figures `sq+`, `sq-`);
+`pick_table` holds each square's lift and set-down times, and `/sync` adds 5
+lift starts, 6 lifted, 7 lowering starts, 8 set down.
+
 ## 6. Testing a trained model live
 
 Tap a sphere and print the prediction. `--at` taps a saved apex without
