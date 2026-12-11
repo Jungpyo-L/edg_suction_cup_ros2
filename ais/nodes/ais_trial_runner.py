@@ -42,7 +42,7 @@ from pathlib import Path
 import numpy as np
 
 from ais_haptic.motion import WRIST3_LIMIT_DEG, move_unwound, wrist3_deg
-from ais_haptic.policy import CONTROL_HZ, DURATION_S, P_MAX_PA, make_controller
+from ais_haptic.policy import CONTROL_HZ, DURATION_S, P_MAX_PA, SPEED_MM_S, make_controller
 from ais_haptic.robot_frame import (BodyCommandIntegrator, load_cups, tool_pose, tool_tilt_deg,
                                                tool_yaw_deg, wrap_deg)
 
@@ -56,6 +56,8 @@ TRACKING_LIMIT_MM = 3.0
 HOLD_AFTER_STOP_S = 1.0     # still, vacuum on, after every trial end (sealed or not)
 STATIC_WINDOW_S = 0.5       # static-pressure statistics use the last part of a still period
 RELEASE_WAIT_S = 0.5
+HOP_SPEED, HOP_ACC = 0.02, 0.3   # hop: lift, travel and descend to 1 mm above the top (m/s, m/s^2)
+HOP_READ_WINDOW_S = 0.1          # hop reading: mean over the last part of the wait
 POLICY_FILES = {('ppo', 3): 'ppo_ch3_v3_s2_ch3_s4.npz', ('ppo', 6): 'ppo_ch6_v3_s2_ch6_s4.npz',
                 ('ppo', 5): 'ppo_ch5_v3_s2_ch5_s4.npz', ('ppo', 4): 'ppo_ch4_v3_s2_ch4_s1.npz'}
 POLICY_NAMES = {f: f.split('_v3_')[1][:-4] for f in POLICY_FILES.values()}   # v3 refit runs, e.g. s2_ch3_s4
@@ -168,6 +170,98 @@ def seal_threshold_pa(args):
     return kpa * 1000.0 if kpa is not None else args.seal_frac * args.pmax_kpa * 1000.0
 
 
+def hop_read(io, cup, wait_s, window_s=HOP_READ_WINDOW_S):
+    """Cup still: wait `wait_s` with the vacuum on, return the mean chamber vacuum (simulator order, Pa) over the last
+    `window_s` and the samples (t from the start of the wait, vacuum)."""
+    t0, t, samples = time.monotonic(), [], []
+    while True:
+        t.append(time.monotonic() - t0)
+        samples.append(cup.sim_vacuum(io.pressure()))
+        if t[-1] >= wait_s:
+            break
+        time.sleep(0.01)
+    t, samples = np.array(t), np.array(samples)
+    return samples[t >= t[-1] - window_s].mean(axis=0), t, samples
+
+
+def hop_move(rtde, args, plan, targets):
+    """From the pressed pose to targets[-1] (targets: one tool pose per control tick of the hold).
+    hop: lift until the lip is hop_clear_mm above the top, travel, descend to 1 mm above the top, press at hop_press_speed.
+    stop: slide at the contact height at the simulator speed (10 mm/s)."""
+    end = list(targets[-1])
+    if args.hop_mode == 'stop':
+        rtde.rtde_c.moveL(end, SPEED_MM_S / 1000., HOP_ACC)
+        return
+    up = list(rtde.rtde_r.getActualTCPPose()); up[2] = plan.z_top + args.hop_clear_mm / 1000.
+    over = list(end); over[2] = up[2]
+    touch = list(end); touch[2] = plan.z_top + 0.001
+    for pose in (up, over):
+        if not rtde.rtde_c.isPoseWithinSafetyLimits(pose):
+            raise RuntimeError('Hop pose outside the robot safety limits: %s' % np.round(pose, 4))
+    rtde.rtde_c.moveL(up, HOP_SPEED, HOP_ACC)
+    rtde.rtde_c.moveL(over, HOP_SPEED, HOP_ACC)
+    rtde.rtde_c.moveL(touch, HOP_SPEED, HOP_ACC)
+    rtde.rtde_c.moveL(end, args.hop_press_speed, HOP_ACC)
+
+
+def hop_loop(args, cup, plan, rtde, io, ctrl, integ, vac0, seal_pa, vac_scale):
+    """Read still, decide once, hold the command for K ticks, move, repeat (HOPPING_20261210.md).
+    The policy sees one frame per tick as in training: the K-1 frames between two readings repeat the earlier reading
+    (with K = 5 they fall between the observation lags and are never used); the applied action is held for K ticks.
+    yaw-momentum filters with dt = K ticks. Success is judged only on the still reading."""
+    K, dt = int(args.hop_ticks), 1.0 / CONTROL_HZ
+    max_hops = int(round(DURATION_S * CONTROL_HZ / K))
+    policy = hasattr(ctrl, 'observe')
+    log = {k: [] for k in ('t', 'vacuum_sim_pa', 'action', 'target', 'actual', 'theta_cmd', 'read_n', 'move_s')}
+    reason, seal_hop, vac, prev, t0 = 'timeout', None, np.asarray(vac0, float), None, time.monotonic()
+    for hop in range(max_hops + 1):
+        if hop:
+            vac, tr, _ = hop_read(io, cup, args.hop_wait_s)
+            log['read_n'].append(len(tr))
+        age = io.pressure_age_s() if hasattr(io, 'pressure_age_s') else None
+        if isinstance(age, float) and age > 0.5:
+            reason = 'sensor_lost'
+            break
+        actual = list(rtde.rtde_r.getActualTCPPose())
+        log['t'].append(time.monotonic() - t0); log['vacuum_sim_pa'].append(vac); log['actual'].append(actual)
+        log['theta_cmd'].append(integ.theta)
+        if np.all(vac >= seal_pa):
+            reason, seal_hop = 'sealed', hop
+            break
+        if hop == max_hops:
+            break
+        if abs(wrist3_deg(rtde)) > WRIST3_LIMIT_DEG - WRIST3_MARGIN_DEG:
+            reason = 'joint_limit'
+            break
+        if policy:
+            if prev is not None:
+                for _ in range(K - 1):
+                    ctrl.observe(prev * vac_scale)
+            a = ctrl.act(vac * vac_scale)
+            for _ in range(K - 1):
+                ctrl.actions.append(a.copy())
+        else:
+            a = ctrl.act(vac * vac_scale, integ.theta, K * dt)
+        targets = []
+        for _ in range(K):
+            targets.append(integ.step(a))
+            if plan.object_distance_mm(integ.xy) > BOUNDARY_MM:
+                reason = 'boundary'
+                break
+        log['action'].append(a); log['target'].append(targets[-1])
+        if reason == 'boundary':
+            break
+        tm = time.monotonic()
+        hop_move(rtde, args, plan, targets)
+        log['move_s'].append(time.monotonic() - tm)
+        err_mm = np.linalg.norm(np.array(rtde.rtde_r.getActualTCPPose()[:3]) - np.array(targets[-1][:3])) * 1000
+        if err_mm > TRACKING_LIMIT_MM:
+            reason = 'tracking_fault'
+            break
+        prev = vac
+    return reason, seal_hop, log
+
+
 def run_trial(args, cup, plan, rtde, io, ctrl):
     """One trial on the robot. Returns (summary dict, per-tick arrays dict)."""
     dt = 1.0 / CONTROL_HZ                       # simulator time per control tick: the controllers always see this
@@ -204,7 +298,9 @@ def run_trial(args, cup, plan, rtde, io, ctrl):
     integ = BodyCommandIntegrator(plan.xy, plan.z_top - args.press_mm / 1000.0, plan.theta, cup, dt)
     io.start_raw_recording()
     io.vacuum(True)
-    static_start, _ = static_pressure(io, cup, plan, rtde, args.settle_s)   # still at the start pose, before control
+    static_start, start_samples = static_pressure(io, cup, plan, rtde, args.settle_s)   # still at the start pose, before control
+    if getattr(args, 'hop_ticks', 0):
+        return run_hops(args, cup, plan, rtde, io, ctrl, integ, static_start, start_samples, q6_before, q6_start)
 
     log = {k: [] for k in ('t', 'sensor_pa', 'vacuum_sim_pa', 'action', 'target', 'actual', 'theta_cmd', 'obs')}
     reason, t0, seal_tick = 'timeout', time.monotonic(), None
@@ -291,6 +387,50 @@ def run_trial(args, cup, plan, rtde, io, ctrl):
     arrays['obs'] = np.array(log['obs']) if log['obs'] and len(log['obs'][0]) else np.zeros((0,))
     arrays.update(hold_vacuum_pa=np.array(hold), raw_receive_s=raw_t - t0 if len(raw_t) else raw_t,
                   raw_stamp_s=raw_stamp, raw_pa=raw_pa)
+    return summary, arrays
+
+
+def run_hops(args, cup, plan, rtde, io, ctrl, integ, static_start, start_samples, q6_before, q6_start):
+    """Hop or stop trial after the press and settle of run_trial; same ending (hold 1 s, release, lift) and summary keys."""
+    vac_scale, seal_pa = vacuum_scale(args), seal_threshold_pa(args)
+    vac0 = np.mean(start_samples[-max(1, int(round(HOP_READ_WINDOW_S / 0.01))):], axis=0)   # last 0.1 s of the settle
+    io.sync(1)
+    t0 = time.monotonic()
+    try:
+        reason, seal_hop, log = hop_loop(args, cup, plan, rtde, io, ctrl, integ, vac0, seal_pa, vac_scale)
+    finally:
+        elapsed = time.monotonic() - t0
+        io.sync(2)
+    static_end, hold = static_pressure(io, cup, plan, rtde, HOLD_AFTER_STOP_S)
+    io.vacuum(False)
+    time.sleep(RELEASE_WAIT_S)
+    raw_t, raw_stamp, raw_pa = io.stop_raw_recording()
+    end_pose = list(rtde.rtde_r.getActualTCPPose())
+    lift = list(end_pose); lift[2] = plan.z_top + HOVER_MM / 1000.0
+    rtde.rtde_c.moveL(lift, MOVE_SPEED / 2, MOVE_ACC)
+    if getattr(args, 'datalog', False):
+        io.datalog(False)
+    actual = np.array(log['actual'])
+    hops = len(log['action'])
+    summary = dict(trial=int(plan.row['trial']), success=reason == 'sealed', reason=reason, time_s=float(elapsed),
+                   ticks=hops * int(args.hop_ticks), seal_tick=None if seal_hop is None else seal_hop * int(args.hop_ticks),
+                   hops=hops, seal_hop=seal_hop, hop_mode=args.hop_mode, hop_ticks=int(args.hop_ticks),
+                   hop_wait_s=args.hop_wait_s, hop_clear_mm=args.hop_clear_mm, hop_press_speed=args.hop_press_speed,
+                   sim_time_s=hops * int(args.hop_ticks) / CONTROL_HZ,
+                   move_s_median=float(np.median(log['move_s'])) if log['move_s'] else None,
+                   path_cmd_mm=integ.path_mm,
+                   path_actual_mm=float(np.sum(np.linalg.norm(np.diff(actual[:, :2], axis=0), axis=1)) * 1000) if len(actual) > 1 else 0.,
+                   yaw_path_deg=integ.yaw_path_deg, end_object_distance_mm=plan.object_distance_mm(end_pose[:2]),
+                   hold_min_vacuum_pa=np.min(hold, axis=0).tolist(), static_start=static_start, static_end=static_end,
+                   start=dict(x_m=plan.xy[0], y_m=plan.xy[1], z_top_m=plan.z_top, body_yaw_deg=plan.theta, tool_yaw_deg=plan.psi),
+                   frame=plan.frame, wrist3_deg=dict(before_unwind=q6_before, start=q6_start),
+                   raw_rate_hz=float((len(raw_t) - 1) / (raw_t[-1] - raw_t[0])) if len(raw_t) > 1 else None,
+                   loop_hz=None, loop_overruns=0)
+    arrays = dict(hop_t=np.array(log['t']), hop_vacuum_pa=np.array(log['vacuum_sim_pa']), hop_actual=actual,
+                  hop_theta_cmd=np.array(log['theta_cmd']), hop_action=np.array(log['action']).reshape(-1, 3),
+                  hop_target=np.array(log['target']).reshape(-1, 6), hop_read_n=np.array(log['read_n']),
+                  hop_move_s=np.array(log['move_s']), hold_vacuum_pa=np.array(hold),
+                  raw_receive_s=raw_t - t0 if len(raw_t) else raw_t, raw_stamp_s=raw_stamp, raw_pa=raw_pa)
     return summary, arrays
 
 
@@ -470,6 +610,14 @@ if __name__ == '__main__':
     parser.add_argument('--seal_kpa', type=float, default=None,
                         help='success: every chamber >= this vacuum (kPa); overrides seal_frac * pmax_kpa')
     parser.add_argument('--pmax_kpa', type=float, default=P_MAX_PA / 1000, help='sealed vacuum measured this session')
+    parser.add_argument('--hop_ticks', type=int, default=0,
+                        help='0: continuous 50 Hz search. K > 0: read still, decide, hold the command for K ticks '
+                             '(K x 0.2 mm at full speed), move, repeat; at most 500/K moves (HOPPING_20261210.md)')
+    parser.add_argument('--hop_mode', choices=('hop', 'stop'), default='hop',
+                        help='hop: lift, travel, press again; stop: slide at the contact height, then stop and read')
+    parser.add_argument('--hop_wait_s', type=float, default=1.0, help='still time before each reading (vacuum lag ~0.26 s)')
+    parser.add_argument('--hop_clear_mm', type=float, default=2.0, help='hop: lip height above the object top while travelling')
+    parser.add_argument('--hop_press_speed', type=float, default=0.01, help='hop: press speed below the top (m/s)')
     parser.add_argument('--lookahead', type=float, default=0.1, help='servoL lookahead time (s), 0.03-0.2')
     parser.add_argument('--gain', type=float, default=300.0, help='servoL gain, 100-2000')
     parser.add_argument('--datalog', action=argparse.BooleanOptionalAction, default=True,
